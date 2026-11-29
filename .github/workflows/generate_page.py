@@ -1260,8 +1260,10 @@ td:first-child {{ text-align: left; font-weight: 600; }}
     os.makedirs("public", exist_ok=True)
     with open("public/index.html", "w", encoding="utf-8") as f:
         f.write(html)
+    with open("public/version.txt", "w", encoding="utf-8") as f:
+        f.write(now_str)
 
-    print(f"页面已生成: public/index.html ({len(html)} 字节)")
+    print(f"页面已生成: public/index.html ({len(html)} 字节), public/version.txt ({now_str})")
     print(f"最新信号: {signal}")
     print(f"比值: {ratio_pct:.2f}%")
     print(f"回测总收益: {total_return_pct:.2f}% | 年化: {annual_return_pct:.2f}% | 最大回撤: {max_dd:.2f}%")

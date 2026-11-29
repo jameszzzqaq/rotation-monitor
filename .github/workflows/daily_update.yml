@@ -1,9 +1,10 @@
 name: 每日更新监控数据
 
 on:
-  schedule:
-    # 每天只跑一次（时间随意，这里取 UTC 16:00 ≈ 北京时间 00:00）
-    - cron: "0 16 * * *"
+  # 定时调度已迁移至 invest-hub Cloudflare Worker Cron（UTC 16:00 每日 = 北京时间 00:00）
+  # 经 workflow_dispatch 准点触发，避免 GitHub Actions schedule 排队延迟或丢跑。
+  # schedule:
+  #   - cron: "0 16 * * *"
   workflow_dispatch:
 
 permissions:
@@ -44,15 +45,15 @@ jobs:
         run: |
           # 数据有效性守卫：关键产物必须存在、非空且 JSON 合法。
           # 不做「必须是今天」的判定：节假日 / 披露滞后属正常（见 README 维护须知）。
-          for f in public/index.html; do
+          for f in public/index.html public/version.txt; do
             test -s "$f" || { echo "::error::守卫失败：$f 缺失或为空"; exit 1; }
             case "$f" in *.json) python3 -m json.tool "$f" >/dev/null || { echo "::error::$f 不是合法 JSON"; exit 1; } ;; esac
           done
           echo "数据有效性守卫通过"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # 只跟踪 public/index.html，其他 public 产物不纳入
-          git add -f public/index.html
+          # 仅跟踪 public/index.html 与 public/version.txt，其他 public 产物不纳入
+          git add -f public/index.html public/version.txt
           if git diff --cached --quiet; then
             echo "no change, skip commit"
           else
