@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 import os
+import time
 
 
 # 自建 Worker 鉴权：密钥只从环境变量读取，绝不写进代码或提交历史
@@ -36,23 +37,31 @@ BACKTEST_START = "2016-08-03"
 # ─── 数据获取 ───────────────────────────────────────────────────
 API_BASE = os.environ.get("A_STOCK_API_BASE", "https://stock-api.yygq.me").rstrip("/")
 
-def fetch_index_data(code, market="sh", start_date="20100101"):
+def fetch_index_data(code, market="sh", start_date="20100101", tries=3):
     # 数据源统一改走 a-stock-api Worker（Cloudflare），彻底去掉对 akshare / 腾讯/中证接口的直连依赖。
-    try:
-        if code == "H30269":
-            j = requests.get(f"{API_BASE}/api/csindex", params={"symbol": code, "start": "20160803"}, timeout=60, headers=_worker_headers()).json()
-            df = pd.DataFrame(j.get("data", []))
-        else:
-            symbol = f"sz{code}" if market == "sz" else f"sh{code}"
-            j = requests.get(f"{API_BASE}/api/kline", params={"symbol": symbol, "start": "2010-01-01"}, timeout=60, headers=_worker_headers()).json()
-            df = pd.DataFrame(j.get("data", []))
-        if df is None or len(df) == 0:
-            return None
-        df["date"] = pd.to_datetime(df["date"])
-        return df
-    except Exception as e:
-        print("fetch_index_data error:", e)
-        return None
+    if code == "H30269":
+        url = f"{API_BASE}/api/csindex"
+        params = {"symbol": code, "start": "20160803"}
+    else:
+        url = f"{API_BASE}/api/kline"
+        symbol = f"sz{code}" if market == "sz" else f"sh{code}"
+        params = {"symbol": symbol, "start": "2010-01-01"}
+
+    for attempt in range(1, tries + 1):
+        try:
+            response = requests.get(url, params=params, timeout=60, headers=_worker_headers())
+            response.raise_for_status()
+            df = pd.DataFrame(response.json().get("data", []))
+            if not df.empty:
+                df["date"] = pd.to_datetime(df["date"])
+                return df
+            reason = "返回空表"
+        except Exception as e:
+            reason = str(e)
+        print(f"fetch_index_data({code}) 第 {attempt} 次失败：{reason}")
+        if attempt < tries:
+            time.sleep(3)
+    return None
 
 def normalize(df, date_col, close_col, open_col=None):
     cols = [date_col, close_col]
