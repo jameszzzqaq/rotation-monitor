@@ -1,6 +1,7 @@
 import requests  # 数据源改走 a-stock-api Worker（不再依赖 akshare）
 import pandas as pd
 import numpy as np
+import json
 from datetime import datetime, timedelta
 import os
 import time
@@ -124,6 +125,7 @@ def run_backtest(data):
         elif position == 'cyb' and ratio > SELL_THRESHOLD:
             pending = {'target': 'hldb', 'ratio': ratio, 'action': '创业板→红利低波', 'signal_date': row['date']}
         nav_daily.append({'date': row['date'], 'nav': mkt, 'cyb_hold': cyb_val, 'hldb_hold': hldb_val,
+                          'cyb_close': cp, 'hldb_close': hp,
                           'ratio': ratio, 'position': position})
 
     nav_df = pd.DataFrame(nav_daily)
@@ -217,6 +219,7 @@ def run_backtest_rsi(data):
 
         nav_daily.append({'date': row['date'], 'nav': shares_cyb * cp + shares_hldb * hp + cash_hold,
                           'cyb_hold': cyb_val, 'hldb_hold': hldb_val,
+                          'prev_month_rsi': rsi, 'prev_month_drop_pct': drop,
                           'ratio': ratio, 'position': position})
 
     nav_df = pd.DataFrame(nav_daily)
@@ -518,14 +521,104 @@ def generate_chart(nav_df, trades, max_dd, title_suffix='', hover_prefix='nav', 
     svg = add_unified_hover(svg, nav_df, id_prefix=hover_prefix, hover_class=hover_class)
     return svg
 
-# ─── 主页面生成 ────────────────────────────────────────────────
-def generate_page():
+def backtest_summary(total_return, annual_return, max_dd, trades):
+    last_trade = None
+    if trades:
+        trade = trades[-1]
+        last_trade = {
+            **trade,
+            "date": trade["date"].date().isoformat(),
+            "signal_date": trade["signal_date"].date().isoformat(),
+        }
+    return {
+        "total_return_pct": total_return,
+        "annual_return_pct": annual_return,
+        "max_drawdown_pct": max_dd,
+        "trade_count": len(trades),
+        "last_trade": last_trade,
+    }
+
+
+def render_llms(snapshot):
+    strategy = snapshot["strategy"]
+    latest = snapshot["latest"]
+    baseline = snapshot["backtest_baseline"]
+    rsi = snapshot["backtest_rsi"]
+    buy = f"{strategy['buy_threshold']:.0%}"
+    sell = f"{strategy['sell_threshold']:.0%}"
+    positions = {"cyb": "创业板指", "hldb": "红利低波"}
+    drop = rsi["latest_prev_month_drop_pct"]
+    drop_text = "N/A" if drop is None else f"{drop:+.2f}%"
+
+    def performance(name, result):
+        trade = result["last_trade"]
+        last = f"{trade['date']} {trade['action']}" if trade else "无"
+        return (
+            f"| {name} | {result['total_return_pct']:.2f}% | {result['annual_return_pct']:.2f}% "
+            f"| {result['max_drawdown_pct']:.2f}% | {result['trade_count']} | {last} |"
+        )
+
+    recent = "\n".join(
+        f"| {row['date']} | {row['cyb_close']:.2f} | {row['hldb_close']:.2f} | {row['ratio_pct']:.2f}% "
+        f"| {positions[row['position']]} | {row['nav']:.2f} |"
+        for row in snapshot["recent_20d"][-10:]
+    )
+    return f"""# {strategy['name']} · 数据摘要
+
+> 生成时间：{snapshot['updated']}（北京时间）　最新行情日：{snapshot['asof']}
+> 在线看板：https://invest.yygq.me/rotation/
+> 机器可读：https://invest.yygq.me/rotation/latest.json
+
+## 策略规则
+
+比值 = 创业板指（{strategy['cyb_code']}）收盘点位 ÷ 中证红利低波（{strategy['hldb_code']}）收盘点位。
+两版均从红利低波开始，收盘判断信号，下一交易日开盘换仓。
+
+- 基准版：比值 < {buy} 时买入创业板指，> {sell} 时切回红利低波，区间内含边界维持持仓。
+- RSI 抄底版：持有红利低波且比值 < {buy} 时转为现金。空仓期间，每月首个交易日检查创业板指上月月线 RSI({rsi['rsi_period']}) 和月涨跌幅。
+  若 RSI < {rsi['rsi_oversold']}、上月跌幅超过 {rsi['month_drop_threshold']}% 且比值 < {sell}，则发出买入创业板指信号。空仓或持有创业板指时，比值 > {sell} 则切回红利低波。
+
+## 最新读数
+
+- 创业板指收盘 {latest['cyb_close']:.2f}，日涨跌幅 {latest['cyb_chg_1d_pct']:+.2f}%。
+- 中证红利低波收盘 {latest['hldb_close']:.2f}，日涨跌幅 {latest['hldb_chg_1d_pct']:+.2f}%。
+- 比值 {latest['ratio_pct']:.2f}%，基准版信号为「{latest['signal']}」，收盘持仓为{positions[latest['current_position']]}。
+- 距买入阈值 {latest['dist_to_buy_pct']:+.2f} 个百分点（比值减 {buy}），距卖出阈值 {latest['dist_to_sell_pct']:+.2f} 个百分点（{sell} 减比值）。负数表示已越过对应阈值。
+- 创业板指上月 RSI({rsi['rsi_period']}) 为 {fmt_num(rsi['latest_prev_month_rsi'])}，上月涨跌幅为 {drop_text}。
+
+## 历史回测（{baseline['start_date']} 至 {snapshot['asof']}）
+
+| 版本 | 累计收益率 | 年化收益率 | 最大回撤 | 换仓次数 | 最近一次换仓 |
+| --- | ---: | ---: | ---: | ---: | --- |
+{performance('基准版', baseline)}
+{performance('RSI 抄底版', rsi)}
+
+## 近 10 个交易日
+
+| 日期 | 创业板指 | 红利低波 | 比值 | 基准版持仓 | 基准版资产（元） |
+| --- | ---: | ---: | ---: | --- | ---: |
+{recent}
+
+## 大模型读取规则
+
+1. 引用最新行情日和在线看板链接，区分行情日与生成时间。
+2. 直接引用快照中的信号、持仓和回测指标，不用表中四舍五入后的点位重新计算。N/A 或 null 表示无可用数据。
+3. 区分收盘信号与已执行的换仓。历史回测仅供研究，不构成投资建议。
+"""
+
+
+def fetch_indices():
     print("正在获取指数数据...")
 
     cyb_df = fetch_index_data(CYB_CODE, market="sz")
     if cyb_df is None: raise RuntimeError("无法获取创业板指数据")
     hldb_df = fetch_index_data(HLDB_CODE)
     if hldb_df is None: raise RuntimeError("无法获取红利低波指数数据")
+    return cyb_df, hldb_df
+
+
+def generate_page(*, indices=None):
+    cyb_df, hldb_df = fetch_indices() if indices is None else indices
 
     opts_cyb_open = "open" if "open" in cyb_df.columns else ("开盘" if "开盘" in cyb_df.columns else None)
     if "date" in cyb_df.columns: cyb = normalize(cyb_df, "date", "close", opts_cyb_open)
@@ -1266,11 +1359,68 @@ td:first-child {{ text-align: left; font-weight: 600; }}
 </body>
 </html>"""
 
+    asof = latest_date.date().isoformat()
+    prev_rsi = rsi_nav_df["prev_month_rsi"].iloc[-1]
+    prev_drop = rsi_nav_df["prev_month_drop_pct"].iloc[-1]
+    snapshot = {
+        "updated": now_str,
+        "asof": asof,
+        "strategy": {
+            "name": "科技红利轮动策略",
+            "cyb_code": CYB_CODE,
+            "hldb_code": HLDB_CODE,
+            "buy_threshold": BUY_THRESHOLD,
+            "sell_threshold": SELL_THRESHOLD,
+        },
+        "latest": {
+            "date": asof,
+            "cyb_close": float(cyb_close),
+            "hldb_close": float(hldb_close),
+            "ratio": ratio,
+            "ratio_pct": ratio_pct,
+            "signal": signal,
+            "current_position": current_pos,
+            "dist_to_buy_pct": ratio_pct - BUY_THRESHOLD * 100,
+            "dist_to_sell_pct": SELL_THRESHOLD * 100 - ratio_pct,
+            "cyb_chg_1d_pct": cyb_chg,
+            "hldb_chg_1d_pct": hldb_chg,
+        },
+        "backtest_baseline": {
+            "start_date": nav_df["date"].iloc[0].date().isoformat(),
+            **backtest_summary(total_return_pct, annual_return_pct, max_dd, trades),
+        },
+        "backtest_rsi": {
+            "rsi_period": RSI_PERIOD,
+            "rsi_oversold": RSI_OVERSOLD,
+            "month_drop_threshold": RSI_MONTH_DROP,
+            "latest_prev_month_rsi": None if pd.isna(prev_rsi) else prev_rsi,
+            "latest_prev_month_drop_pct": None if pd.isna(prev_drop) else prev_drop,
+            **backtest_summary(rsi_total_return_pct, rsi_annual_return_pct, rsi_max_dd, rsi_trades),
+        },
+        "recent_20d": [
+            {
+                "date": row.date.date().isoformat(),
+                "cyb_close": row.cyb_close,
+                "hldb_close": row.hldb_close,
+                "ratio_pct": row.ratio * 100,
+                "position": row.position,
+                "nav": row.nav,
+            }
+            for row in nav_df.tail(20).itertuples()
+        ],
+    }
+    latest_json = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    llms = render_llms(snapshot)
+
     os.makedirs("public", exist_ok=True)
     with open("public/index.html", "w", encoding="utf-8") as f:
         f.write(html)
     with open("public/version.txt", "w", encoding="utf-8") as f:
         f.write(now_str)
+    with open("public/latest.json", "w", encoding="utf-8") as f:
+        f.write(latest_json)
+    with open("public/llms.txt", "w", encoding="utf-8") as f:
+        f.write(llms)
 
     print(f"页面已生成: public/index.html ({len(html)} 字节), public/version.txt ({now_str})")
     print(f"最新信号: {signal}")
